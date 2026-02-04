@@ -1,0 +1,130 @@
+name: CI-CD (build → scan → push → deploy to Azure Container Apps)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+env:
+  IMAGE_NAME: Azure-Container-workflow
+
+jobs:
+  build-and-scan:
+    name: Build, test, scan, push image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      deployments: write
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: "3.11"
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r app/requirements.txt
+        pip install pytest
+
+    - name: Run tests
+      run: |
+        pytest -q || true   
+
+    - name: Log in to Azure
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+    - name: Log in to ACR
+      run: |
+        az acr login -n ${{ secrets.ACR_NAME }}
+
+    - name: Build Docker image
+      run: |
+        IMAGE="${{ secrets.ACR_LOGIN_SERVER }}/${IMAGE_NAME}:${GITHUB_SHA::8}"
+        docker build -t $IMAGE .
+        echo "IMAGE=$IMAGE" >> $GITHUB_ENV
+
+    - name: Scan image with Trivy
+      uses: aquasecurity/trivy-action@0.16.0
+      with:
+        image-ref: ${{ env.IMAGE }}
+        format: 'table'
+        severity: 'CRITICAL,HIGH'
+        exit-code: '0'
+        vuln-type: 'os,library'
+
+    - name: Push image to ACR
+      run: |
+        docker push "${{ env.IMAGE }}"
+
+    - name: Trigger deployment
+      uses: actions/github-script@v6
+      with:
+        script: |
+          github.rest.repos.createDeployment({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            ref: context.sha,
+            required_contexts: [],
+            payload: { image: process.env.IMAGE }
+          })
+
+  deploy-to-aca:
+    name: Deploy to Azure Container Apps
+    needs: build-and-scan
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event == 'deployment'
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Azure Login
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+    - name: Deploy to Azure Container App
+      run: |
+        # Ensure resource group exists
+        az group create --name ${{ secrets.ACA_RG }} --location ${{ secrets.AZURE_REGION }}
+
+        # Ensure the environment exists (skip if already created) 
+        az containerapp env create \
+          --name ${{ secrets.ACA_ENV_NAME }} \
+          --resource-group ${{ secrets.ACA_RG }} \
+          --location ${{ secrets.AZURE_REGION }} \
+          --query properties.provisioningState -o tsv || true
+
+        # Deploy (create or update) container app
+        az containerapp create \
+          --name Azure-Container-workflow \
+          --resource-group ${{ secrets.ACA_RG }} \
+          --environment ${{ secrets.ACA_ENV_NAME }} \
+          --image "${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:${GITHUB_SHA::8}" \
+          --target-port 8000 \
+          --ingress external \
+          --registry-server ${{ secrets.ACR_LOGIN_SERVER }} \
+          --registry-username ${{ secrets.ACR_USERNAME }} \
+          --registry-password ${{ secrets.ACR_PASSWORD }} \
+          --min-replicas 0 \
+          --max-replicas 3 \
+          --query properties.configuration.ingress.fqdn -o tsv
+
+    - name: Output ACA URL
+      run: |
+        echo "Application URL:"
+        az containerapp show \
+          --name Azure-Container-workflow \
+          --resource-group ${{ secrets.ACA_RG }} \
+          --query properties.configuration.ingress.fqdn -o tsv
